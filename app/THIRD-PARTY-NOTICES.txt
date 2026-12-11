@@ -1,7 +1,7 @@
-Mount Kindle: third-party software
-==================================
+Mount MTP: third-party software
+===============================
 
-Mount Kindle itself (the app and the kindle-mtpfs helper) is MIT licensed.
+Mount MTP itself (the app, the mtpfs helper, and the mtp-sync helper) is MIT licensed.
 See LICENSE-kindle-mtp-mount.txt. Source: https://github.com/voantony/kindle-mtp-mount
 
 The app bundles two libraries, unmodified, as separate dynamic libraries in
@@ -21,7 +21,7 @@ The binaries are Homebrew builds of those releases. Their install names were
 changed to @rpath so they load from inside the app; their code wasn't changed.
 To use a different build, replace the .dylib files in Contents/Frameworks with
 compatible builds (same file names) and re-sign the app ad hoc:
-    codesign --force --deep --sign - "Mount Kindle.app"
+    codesign --force --deep --sign - "Mount MTP.app"
 
 macFUSE (https://macfuse.github.io/) is not bundled. Install it separately.
 Its libfuse3 is loaded from /usr/local/lib.

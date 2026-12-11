@@ -1,0 +1,151 @@
+#!/bin/bash
+# mtp-mount: mount any Android or MTP device in Finder as a removable drive.
+# usage: mtp-mount [--ro] [--debug] [--no-local] [--list]
+#                  [--device SPEC] [--storage SPEC] [--volname NAME] [MOUNTPOINT]
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="$DIR/mtpfs"
+LOG="$HOME/Library/Logs/mtp-mount.log"
+STATE_DIR="$HOME/Library/Caches/mtp-mount"
+PIDF="$STATE_DIR/mtp-mount.pid"
+MNTF="$STATE_DIR/mtp-mount.mnt"
+
+redact() { sed -E 's/(^|[^0-9A-Za-z])G[0-9A-Z]*[0-9][0-9A-Z]{8,}/\1GR…(redacted)/g'; }
+
+usage() {
+  cat <<'EOF'
+usage: mtp-mount [--ro] [--debug] [--no-local] [--list]
+                 [--device SPEC] [--storage SPEC] [--volname NAME] [MOUNTPOINT]
+
+  --list          list connected MTP devices (index, vid:pid, name) and exit
+  --device SPEC   pick device by 0-based index or VID:PID (e.g. 0 or 18d1:4ee1)
+  --storage SPEC  mount only one storage (by index, id, or name)
+  --volname NAME  Finder volume name (default: detected device name)
+  --ro            read-only: every change returns 'Read-only file system'
+  --no-local      hide from Finder's Locations (reachable only at /Volumes/<Name>)
+  --debug         log each MTP operation
+
+Mounts read-write by default at /Volumes/<DeviceName> (or MOUNTPOINT).
+Deletes on MTP devices are immediate and permanent.
+EOF
+}
+
+ARGS=()
+LIST_ONLY=0
+DEV_SPEC=""
+VOLNAME=""
+MNT=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ro|--debug|--no-local) ARGS+=("$1"); shift ;;
+    --list) LIST_ONLY=1; shift ;;
+    --device) DEV_SPEC="${2:?--device needs a value}"; ARGS+=("--device" "$DEV_SPEC"); shift 2 ;;
+    --device=*) DEV_SPEC="${1#--device=}"; ARGS+=("--device" "$DEV_SPEC"); shift ;;
+    --storage) ARGS+=("--storage" "${2:?--storage needs a value}"); shift 2 ;;
+    --storage=*) ARGS+=("--storage" "${1#--storage=}"); shift ;;
+    --volname) VOLNAME="${2:?--volname needs a value}"; ARGS+=("--volname" "$VOLNAME"); shift 2 ;;
+    --volname=*) VOLNAME="${1#--volname=}"; ARGS+=("--volname" "$VOLNAME"); shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "unknown option: $1 (see mtp-mount --help)" >&2; exit 2 ;;
+    *) if [ -z "$MNT" ]; then MNT="$1"; shift; else echo "unexpected argument: $1" >&2; exit 2; fi ;;
+  esac
+done
+
+[ -x "$BIN" ] || { echo "missing $BIN (run ./install.sh or make install)" >&2; exit 1; }
+
+if [ "$LIST_ONLY" -eq 1 ]; then
+  OUT="$("$BIN" --list 2>&1)"
+  if [ -z "$OUT" ]; then
+    echo "No MTP devices found. Plug in your Android phone or Kindle, unlock it, and select File Transfer (MTP)." >&2
+    exit 0
+  fi
+  printf '%s\n' "$OUT" | redact
+  exit 0
+fi
+
+# Check for common conflicting apps that grab USB MTP interfaces
+if pgrep -qf 'Android File Transfer Agent|/Android File Transfer\.app/'; then
+  echo "Android File Transfer is running and will hold the device. Quit it (including Android File Transfer Agent in Activity Monitor), then run mtp-mount again." >&2
+  exit 1
+fi
+if pgrep -qf '/OpenMTP\.app/'; then
+  echo "OpenMTP is running and will hold the device. Quit OpenMTP, then run mtp-mount again." >&2
+  exit 1
+fi
+if pgrep -qf '/calibre\.app/'; then
+  echo "Calibre is running and may hold the device. Quit Calibre, then run mtp-mount again." >&2
+  exit 1
+fi
+
+if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
+  PREV_MNT="$(cat "$MNTF" 2>/dev/null || echo /Volumes/MTP)"
+  if mount | grep -q " on $PREV_MNT "; then
+    echo "An MTP device is already mounted at $PREV_MNT (pid $(cat "$PIDF")). Run mtp-unmount first."
+    exit 0
+  fi
+  echo "mtpfs is already running (pid $(cat "$PIDF")); run mtp-unmount first." >&2
+  exit 1
+fi
+
+# Determine default mount point from --volname or detected device name
+if [ -z "$MNT" ]; then
+  if [ -n "$VOLNAME" ]; then
+    NAME="$VOLNAME"
+  else
+    LIST="$("$BIN" --list 2>/dev/null || true)"
+    NAME=""
+    if [ -n "$LIST" ]; then
+      if [ -n "$DEV_SPEC" ]; then
+        if [[ "$DEV_SPEC" == *:* ]]; then
+          LOW="$(printf '%s' "$DEV_SPEC" | tr '[:upper:]' '[:lower:]')"
+          NAME="$(printf '%s\n' "$LIST" | awk -F'\t' -v vp="$LOW" 'tolower($2)==vp {print $3; exit}')"
+        else
+          NAME="$(printf '%s\n' "$LIST" | awk -F'\t' -v idx="$DEV_SPEC" '$1==idx {print $3; exit}')"
+        fi
+      else
+        NAME="$(printf '%s\n' "$LIST" | head -n 1 | cut -f3)"
+      fi
+    fi
+    NAME="$(printf '%s' "$NAME" | sed -E 's/[\/:,]+/-/g; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+    [ -n "$NAME" ] || NAME="MTP"
+  fi
+  MNT="/Volumes/$NAME"
+fi
+
+if mount | grep -q " on $MNT "; then
+  echo "Device is already mounted at $MNT"
+  exit 0
+fi
+
+mkdir -p "$(dirname "$LOG")" "$STATE_DIR"
+: > "$LOG"
+nohup "$BIN" ${ARGS[@]+"${ARGS[@]}"} "$MNT" >>"$LOG" 2>&1 </dev/null &
+PID=$!
+echo "$PID" > "$PIDF"
+echo "$MNT" > "$MNTF"
+
+for _ in $(seq 1 180); do
+  if mount | grep -q " on $MNT "; then
+    echo "Mounted at $MNT (pid $PID). Eject it in Finder or run mtp-unmount when done."
+    exit 0
+  fi
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "mtp-mount failed:" >&2
+    redact < "$LOG" >&2
+    rm -f "$PIDF" "$MNTF"
+    if grep -q "extension not enabled\|requires approval" "$LOG"; then
+      echo "" >&2
+      echo "macOS hasn't enabled macFUSE's file system extension yet. Turn it on once in" >&2
+      echo "System Settings > General > Login Items & Extensions > File System Extensions" >&2
+      echo "(switch on macFUSE), then run mtp-mount again." >&2
+    fi
+    exit 1
+  fi
+  sleep 0.5
+done
+
+echo "still not mounted after 90 s; log so far:" >&2
+redact < "$LOG" >&2
+echo "(left running as pid $PID; run mtp-unmount to stop it)" >&2
+exit 1

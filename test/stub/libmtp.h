@@ -32,3 +32,4 @@ LIBMTP_error_number_t LIBMTP_Detect_Raw_Devices(LIBMTP_raw_device_t **, int *);
 LIBMTP_mtpdevice_t *LIBMTP_Open_Raw_Device_Uncached(LIBMTP_raw_device_t *);
 void LIBMTP_Release_Device(LIBMTP_mtpdevice_t *);
 char *LIBMTP_Get_Modelname(LIBMTP_mtpdevice_t *);
+char *LIBMTP_Get_Friendlyname(LIBMTP_mtpdevice_t *);

@@ -1,15 +1,19 @@
-# Installing kindle-mtp-mount: instructions for AI coding agents
+# Installing mtp-mount: instructions for AI coding agents
 
-You're helping a person mount their Kindle as a Finder drive on their Mac.
-Follow these steps in order. Some steps can only be done by the human. Stop and
-ask them, and wait for them to confirm before you continue.
+You're helping a person mount their Android phone, tablet, Kindle, or other
+MTP device as a native Finder drive on their Mac, with optional resumable
+batch transfers and two-way folder sync. Follow these steps in order. Some
+steps can only be done by the human. Stop and ask them, and wait for them to
+confirm before you continue.
 
 ## What this is
 
-A small macFUSE file system that shows a USB-connected Kindle Colorsoft (1st
-gen, USB ID `1949:9981`) as `/Volumes/Kindle`. It talks to the Kindle over
-MTP with libmtp 1.1.23. It's **read-write by default, and deletes on the
-Kindle are permanent** (there's no Trash on the device).
+A 100% Free and Open Source (MIT) macFUSE file system (`mtpfs`) and CLI/GUI
+toolkit (`mtp-mount`, `mtp-unmount`, `mtp-sync`, `Mount MTP.app`) that shows
+any USB-connected Android or MTP device as `/Volumes/<DeviceName>` in Finder.
+It talks MTP with `libmtp` and runs on macFUSE 5's FSKit backend (no kernel
+extensions). It's **read-write by default, and deletes on the device are
+permanent** (there's no Trash on MTP devices).
 
 ## Rules for you, the agent
 
@@ -18,15 +22,16 @@ Kindle are permanent** (there's no Trash on the device).
 - **Never tell the human to enable kernel extensions or lower security in
   Recovery Mode.** It isn't needed: this tool uses macFUSE's FSKit backend.
 - **Don't use sudo.** `install.sh` doesn't need it.
-- **Don't write, rename or delete anything on the Kindle** except inside a
-  scratch folder you create for testing (for example `/Volumes/Kindle/documents/_mount_test`),
-  and remove that folder afterwards. Never touch existing books, `/koreader`,
-  `/system` or files at the Kindle's root. Use `kindle-mount --ro` when you
-  only need to read.
-- **Don't reset, unplug or "fix" the USB connection.** If the Kindle is busy,
-  stop and tell the human (usually Calibre needs to be quit).
-- Output masks the Kindle's serial number. Keep it that way when you report
-  logs: don't print the raw log in other ways.
+- **Don't write, rename or delete anything on the user's device** except inside
+  a scratch folder you create for testing (for example
+  `/Volumes/<Device>/Download/_mount_test` or
+  `/Volumes/Kindle/documents/_mount_test`), and remove that folder afterwards.
+  Never touch existing photos, books, `/DCIM`, `/koreader`, `/system`, or files
+  at the root. Use `mtp-mount --ro` when you only need to read.
+- **Don't reset, unplug or "fix" the USB connection.** If the device is busy,
+  stop and tell the human (usually Android File Transfer Agent, OpenMTP, or
+  Calibre needs to be quit).
+- Output masks Kindle serial numbers. Keep it that way when you report logs.
 
 ## Steps
 
@@ -45,12 +50,12 @@ Kindle are permanent** (there's no Trash on the device).
    cd kindle-mtp-mount
    ./install.sh                  # or: ./install.sh --prefix /some/writable/bin
    ```
-   It's safe to run more than once. It installs libmtp with Homebrew if needed,
-   checks for libmtp 1.1.23 and macFUSE 5+, builds, runs the unit tests,
-   installs `kindle-mount`, `kindle-unmount` and `kindle-mtpfs` to
-   `~/.local/bin`, and does a dry check. If it says `~/.local/bin` isn't on
-   PATH, tell the human the line to add to `~/.zshrc`, or call the tools by
-   their full path.
+   It's safe to run more than once. It installs `libmtp` with Homebrew if
+   needed, checks for macFUSE 5+, builds `mtpfs`, runs the C and Python unit
+   tests, installs `mtp-mount`, `mtp-unmount`, `mtp-sync`, `mtpfs` (and
+   `kindle-mount`/`kindle-unmount` aliases) to `~/.local/bin`, and does a dry
+   check. If it says `~/.local/bin` isn't on PATH, tell the human the line to
+   add to `~/.zshrc`, or call the tools by their full path.
 
 4. **Turn on the file system extension (human step, once).** Ask the human to
    open **System Settings > General > Login Items & Extensions > File System
@@ -58,49 +63,55 @@ Kindle are permanent** (there's no Trash on the device).
    on `pluginkit` to confirm it: it may not show the module as enabled even
    when it works. The mount in step 6 is the real test.
 
-5. **Quit Calibre (human step).** Calibre, Android File Transfer and OpenMTP
-   all grab the Kindle. Only one program can hold it at a time. Ask the
-   human to quit them, then plug in the Kindle and unlock it.
+5. **Prepare the device and quit conflicting apps (human step).** Android File
+   Transfer (including its background `Android File Transfer Agent`), OpenMTP,
+   and Calibre all grab MTP devices. Only one program can hold a device at a
+   time. Ask the human to quit them, plug in the Android phone or Kindle with
+   a USB data cable, unlock it, and (on Android) tap the USB notification and
+   select **File Transfer / MTP**.
 
 6. **Verify, read-only first.**
    ```sh
-   kindle-mount --ro
-   ls /Volumes/Kindle            # expect documents, koreader, ...
-   ls /Volumes/Kindle/documents | head
-   kindle-unmount
+   mtp-mount --list
+   mtp-mount --ro
+   ls /Volumes/                  # find the mounted device folder
+   mtp-unmount
    ```
-   If `kindle-mount` prints "File system extension not enabled", step 4 isn't
-   done yet. If it says the Kindle is busy, go back to step 5.
+   If `mtp-mount` prints "File system extension not enabled", step 4 isn't
+   done yet. If it says the device is busy, go back to step 5. If it says "no
+   storage accessible", ask the human to unlock the phone and switch USB mode
+   to **File Transfer / MTP**.
 
 7. **Optional write test, in a scratch folder only.**
    ```sh
-   kindle-mount
-   T=/Volumes/Kindle/documents/_mount_test
+   mtp-mount
+   T="/Volumes/<Device>/Download/_mount_test"   # or documents/_mount_test on Kindle
    mkdir "$T" && echo hello > "$T/hello.txt" && cat "$T/hello.txt"
    mv "$T/hello.txt" "$T/renamed.txt" && rm "$T/renamed.txt" && rmdir "$T"
-   kindle-unmount
+   mtp-unmount
    ```
 
 8. **Hand over.** Tell the human:
-   - `kindle-mount` mounts read-write and `kindle-mount --ro` read-only.
-   - The drive is at `/Volumes/Kindle` and in Finder's sidebar under Locations, with an eject button.
-   - Deletes there are permanent.
-   - Eject it in Finder or run `kindle-unmount` before using Calibre again.
-   - The log is at `~/Library/Logs/kindle-mount.log`.
+   - `mtp-mount` mounts read-write and `mtp-mount --ro` read-only (`mtp-mount --list` shows connected devices).
+   - The drive appears at `/Volumes/<Device>` and in Finder's sidebar under Locations, with an eject button.
+   - `mtp-sync push|pull|bisync|resume|status` handles resumable batch transfers and two-way folder syncs across USB drops.
+   - Deletes on MTP devices are permanent.
+   - Eject it in Finder or run `mtp-unmount` before using other MTP apps.
+   - The log is at `~/Library/Logs/mtp-mount.log`.
 
 ## Mac app (optional)
 
-If the human wants the menu-bar app, build it with `app/build-app.sh`. This
-needs Xcode or the command line tools, and it writes `dist/Mount Kindle.app`.
-Copy the app to `/Applications` only if the human agrees. You can drive it
-with `open mountkindle://mount`, `open mountkindle://unmount` and
-`open mountkindle://quit`, and its log is `~/Library/Logs/MountKindle.log`.
-The same rules apply: don't touch System Settings, and the human does the
-file system extension step.
+If the human wants the menu-bar + Transfer & Sync GUI app, build it with
+`app/build-app.sh`. This needs Xcode or the command line tools, and it writes
+`dist/Mount MTP.app`. Copy the app to `/Applications` only if the human agrees.
+You can drive it with `open mountmtp://mount`, `open mountmtp://unmount`,
+`open mountmtp://sync`, and `open mountmtp://quit`, and its log is
+`~/Library/Logs/MountMTP.log`. The same rules apply: don't touch System
+Settings, and the human does the file system extension step.
 
 ## Uninstall
 
 ```sh
-kindle-unmount 2>/dev/null; rm -f ~/.local/bin/kindle-mount ~/.local/bin/kindle-unmount ~/.local/bin/kindle-mtpfs
+mtp-unmount 2>/dev/null; rm -f ~/.local/bin/mtp-mount ~/.local/bin/mtp-unmount ~/.local/bin/mtp-sync ~/.local/bin/mtpfs ~/.local/bin/kindle-mount ~/.local/bin/kindle-unmount ~/.local/bin/kindle-mtpfs
 ```
 (Leave macFUSE and libmtp alone unless the human asks you to remove them.)

@@ -1,0 +1,50 @@
+#!/bin/bash
+# mtp-unmount: unmount the mounted MTP drive and release USB cleanly.
+set -u
+STATE_DIR="$HOME/Library/Caches/mtp-mount"
+PIDF="$STATE_DIR/mtp-mount.pid"
+MNTF="$STATE_DIR/mtp-mount.mnt"
+LOG="$HOME/Library/Logs/mtp-mount.log"
+
+redact() { sed -E 's/(^|[^0-9A-Za-z])G[0-9A-Z]*[0-9][0-9A-Z]{8,}/\1GR…(redacted)/g'; }
+
+MNT="${1:-}"
+if [ -z "$MNT" ] && [ -f "$MNTF" ]; then
+  MNT="$(cat "$MNTF")"
+fi
+if [ -z "$MNT" ]; then
+  # Fall back to legacy Kindle path if mounted
+  if mount | grep -q " on /Volumes/Kindle "; then
+    MNT="/Volumes/Kindle"
+  else
+    MNT="/Volumes/MTP"
+  fi
+fi
+
+PID=""
+[ -f "$PIDF" ] && PID="$(cat "$PIDF")"
+
+if mount | grep -q " on $MNT "; then
+  umount "$MNT" 2>&1 | redact || diskutil unmount "$MNT" 2>&1 | redact
+fi
+
+if [ -n "$PID" ]; then
+  for _ in $(seq 1 30); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+  if kill -0 "$PID" 2>/dev/null; then
+    echo "mtpfs (pid $PID) still running; asking it to stop" >&2
+    kill -TERM "$PID"
+    for _ in $(seq 1 20); do kill -0 "$PID" 2>/dev/null || break; sleep 0.5; done
+  fi
+  if kill -0 "$PID" 2>/dev/null; then
+    echo "mtpfs did not exit; USB may still be held" >&2
+    exit 1
+  fi
+  rm -f "$PIDF" "$MNTF"
+fi
+
+if mount | grep -q " on $MNT "; then
+  echo "still mounted at $MNT" >&2
+  exit 1
+fi
+[ -f "$LOG" ] && tail -n 1 "$LOG" | redact
+echo "Unmounted $MNT; USB released."

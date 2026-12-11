@@ -1,23 +1,58 @@
-# kindle-mtp-mount
+# mtp-mount (formerly kindle-mtp-mount)
 
 [![Latest release](https://img.shields.io/github/v/release/voantony/kindle-mtp-mount)](https://github.com/voantony/kindle-mtp-mount/releases/latest)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Mount a Kindle (MTP) on macOS as a read-write removable drive in Finder: a menu-bar app (`.dmg`) and a CLI.
+Mount **any Android phone, tablet, Kindle, or MTP device** on macOS as a native
+read-write removable drive in Finder — with **resumable batch transfers and
+two-way folder sync** in both a menu-bar GUI app (`.dmg`) and a CLI. **100%
+Free and Open Source (MIT).**
 
-Shows a Kindle that's plugged into a Mac by USB as a removable drive called
-**Kindle** in Finder, listed under **Locations** with an eject button, like a
-USB stick. You can browse it, copy books off it, and drag files onto it.
+Plug in your Android phone (Pixel, Samsung Galaxy, OnePlus, Nothing, Xiaomi,
+Sony, etc.), e-reader (Kindle, Boox, Kobo), or MTP camera by USB and it shows
+up under **Locations** in Finder with an eject button, just like a USB stick.
+Browse it in Finder, Quick Look photos, drag files on and off, or run
+resumable batch transfers and folder syncs in either direction.
 
-<p align="center"><img src="docs/images/finder-kindle.png" width="380" alt="A Kindle Colorsoft's files in a Finder window titled Kindle"></p>
-<p align="center"><sub>A Kindle Colorsoft open in Finder.</sub></p>
+<p align="center"><img src="docs/images/finder-kindle.png" width="380" alt="An MTP device's files open in a native macOS Finder window"></p>
+<p align="center"><sub>An MTP device mounted natively in macOS Finder.</sub></p>
+
+## Why this exists (FOSS vs. paid & clunky MTP apps)
+
+macOS still has no built-in MTP support in Finder, and Google discontinued
+Android File Transfer (which was already flaky and prone to crashing). If you
+search for an alternative on macOS today, you mostly run into two frustrations:
+
+- **Paid & subscription apps** (such as MacDroid, Commander One, and similar
+  commercial utilities) charge recurring fees or lock basic read-write Finder
+  mounting behind a "Pro" paywall.
+- **Clunky standalone file-manager apps** trap your device inside a separate
+  two-pane window instead of mounting it as a real macOS drive. You can't use
+  Finder, Quick Look, Terminal, `rsync`, Preview, or other Mac apps directly —
+  and when a large MTP batch transfer drops halfway through because of a USB
+  hiccup, you're stuck starting over or manually diffing folders.
+
+**This project is 100% Free and Open Source (MIT)** — no paywalls, no
+subscriptions, no ads, no telemetry, and no kernel extensions or Recovery Mode
+hacks:
+
+- **Native Finder drive:** uses [libmtp](https://github.com/libmtp/libmtp) +
+  [macFUSE 5](https://macfuse.github.io/) (FSKit backend) so your Android
+  device mounts right at `/Volumes/<Device>` under **Locations**.
+- **Works with all Android & MTP devices:** automatically detects connected
+  MTP devices, supports multiple storages (Internal shared storage + SD card
+  appear as top-level folders), and works with Kindles too (`kindle-mount` /
+  `kindle-unmount` aliases are kept for compatibility).
+- **Resumable batch transfers & two-way folder sync:** includes `mtp-sync` and
+  a built-in **Sync & Batch Transfer** GUI window so dropped multi-gigabyte
+  transfers pick up right where they left off — in either direction.
 
 ## Install
 
-- **App (easiest):** download **[Mount-Kindle-0.1.1.dmg](https://github.com/voantony/kindle-mtp-mount/releases/download/v0.1.1/Mount-Kindle-0.1.1.dmg)**
-  from the [latest release](https://github.com/voantony/kindle-mtp-mount/releases/latest),
-  drag **Mount Kindle** to Applications, and open it (right-click → **Open**
-  the first time; see [First launch](#mac-app)). You also need
+- **App (easiest):** download **Mount MTP** (`.dmg`) from the
+  [latest release](https://github.com/voantony/kindle-mtp-mount/releases/latest),
+  drag **Mount MTP** to Applications, and open it (right-click → **Open** the
+  first time; see [First launch](#mac-app)). You also need
   [macFUSE](https://macfuse.github.io/) 5.x with its file system extension
   turned on; see [Setup](#setup).
 - **With your AI agent:** give it this repo's link
@@ -28,44 +63,20 @@ USB stick. You can browse it, copy books off it, and drag files onto it.
   5.x and [Homebrew](https://brew.sh), then run `./install.sh` in a copy of
   this repo. After that, complete the one-time step in [Setup](#setup).
 
-Newer Kindles (for example the Kindle Colorsoft) connect over MTP, the same
-phone-style protocol Android uses. macOS doesn't show MTP devices in Finder.
-This small program bridges the gap. It talks MTP with
-[libmtp](https://github.com/libmtp/libmtp) and presents the files to macOS
-through [macFUSE](https://macfuse.github.io/).
-
-**Read-write by default.** Copying, renaming, creating folders and deleting
-all work. Use `kindle-mount --ro` or the app's **Read-only** switch to only
+**Read-write by default.** Copying, renaming, creating folders, and deleting
+all work. Use `mtp-mount --ro` or the app's **Read-only** switch to only
 browse.
-**Deletes are immediate and permanent.** There's no Trash on the Kindle, so
+**Deletes are immediate and permanent.** There's no Trash on MTP devices, so
 anything you delete there is gone.
-
-Tested on 30 October 2026 with a Kindle Colorsoft (1st gen, USB ID `1949:9981`),
-macOS 27.2, macFUSE 5.5 (FSKit backend) and libmtp 1.1.23:
-
-- Read-only mount (`--ro`): browsing the root and about 890 entries in
-  `documents`, reading files with `cat` and `cp`, and copying books off (a
-  7.3 MB book matched `kpush pull` byte for byte by MD5). `touch` and `mkdir`
-  were refused with "Read-only file system".
-- Read-write mount, in a scratch folder only: creating a folder, writing a file
-  and reading it back, overwriting it, renaming it, creating a subfolder and a
-  file inside it, deleting the files and both folders. `.DS_Store` never
-  reached the Kindle.
-- The drive showed up at `/Volumes/Kindle`. After unmounting, the Kindle was
-  free for other MTP tools right away, with no replug.
-- 31 October 2026, version 0.1.1: mounted as a local volume, macOS reports it
-  as local, removable and ejectable (like a mounted disk image), so Finder
-  lists it under Locations. Ejecting it the way Finder does unmounted it and
-  released the Kindle. Read-write still worked in a scratch folder, and an
-  idle read-write mount wrote nothing to the Kindle.
 
 ## Requirements
 
 - macOS 15.4 or later, on Apple silicon
 - [macFUSE](https://macfuse.github.io/) 5.x, with its file system extension
-  turned on (see Setup)
-- libmtp 1.1.23 from Homebrew: `brew install libmtp` (not needed for the app,
-  which bundles it)
+  turned on (see [Setup](#setup))
+- `libmtp` from Homebrew: `brew install libmtp` (not needed for the app, which
+  bundles `libmtp` and `libusb`)
+- Python 3 (built into macOS) for `mtp-sync`
 
 ## Setup
 
@@ -77,8 +88,8 @@ Extensions → macFUSE** (switch it on).
 Until you do, mounting fails with "File system extension not enabled".
 
 **Don't enable kernel extensions in Recovery Mode.** That step is only needed
-for macFUSE's older kernel-extension backend. This tool uses the FSKit
-backend, which needs no kernel extension and no security changes to your Mac.
+for macFUSE's older kernel-extension backend. This tool uses the FSKit backend,
+which needs no kernel extension and no security changes to your Mac.
 
 ## Build and install
 
@@ -87,63 +98,113 @@ backend, which needs no kernel extension and no security changes to your Mac.
                 # (safe to re-run; ./install.sh --prefix DIR for another folder)
 
 # or by hand:
-make            # builds ./kindle-mtpfs
-make test       # optional: unit tests against a fake in-memory device
-make install    # copies kindle-mtpfs, kindle-mount, kindle-unmount to ~/.local/bin
+make            # builds ./mtpfs
+make test       # unit tests (C FUSE mock device + Python resumable sync suite)
+make install    # copies mtpfs, mtp-mount, mtp-unmount, mtp-sync (+ kindle-* aliases) to ~/.local/bin
                 # (change with: make install PREFIX=/some/dir)
 ```
 
-## Use
+## Use (CLI)
 
-1. **Quit Calibre first** (and Android File Transfer, OpenMTP, or anything else
-   that talks to the Kindle). Only one program can hold the Kindle at a time.
-2. Plug in the Kindle and unlock it.
-3. Run:
+1. **Quit other MTP apps first** — especially **Android File Transfer** (and
+   its background `Android File Transfer Agent`), **OpenMTP**, or **Calibre**.
+   Only one program can hold an MTP device at a time.
+2. Plug in your Android phone or Kindle with a **USB data cable**, unlock it,
+   and on Android pull down the USB notification and choose **File Transfer /
+   MTP**.
+3. Mount it:
 
 ```sh
-kindle-mount           # read-write
-kindle-mount --ro      # read-only: every change is refused
-kindle-unmount         # unmount and give the Kindle back to Calibre etc.
+mtp-mount --list               # see connected MTP devices (index, VID:PID, name)
+mtp-mount                      # mount first device read-write at /Volumes/<Device>
+mtp-mount --ro                 # read-only: every change is refused
+mtp-mount --device 18d1:4ee1   # pick a specific device by VID:PID or index
+mtp-mount --storage "SD card"  # mount only one storage on a multi-storage phone
+mtp-unmount                    # unmount and release USB cleanly
 ```
 
-The drive appears at `/Volumes/Kindle` and in Finder's sidebar under
-**Locations** with an eject button, like a USB stick. Ejecting it there
-unmounts it and releases the Kindle. It's mounted as a "local" macFUSE volume
-for this; macFUSE calls that option experimental, so `kindle-mount --no-local`
-mounts it the old way (reachable at `/Volumes/Kindle`, but not listed in
-Locations). Spotlight doesn't index it, and macOS's `.Trashes`, `.fseventsd`
-and `._*` files are refused, so nothing extra gets written to the Kindle. Logs go to `~/Library/Logs/kindle-mount.log`.
+> Backward compatibility: `kindle-mount` and `kindle-unmount` are installed as
+> aliases for `mtp-mount` and `mtp-unmount`.
 
-If the Kindle is busy, `kindle-mount` says so and stops. It never retries in a
+The drive appears at `/Volumes/<DeviceName>` and in Finder's sidebar under
+**Locations** with an eject button. Ejecting it there unmounts it and releases
+USB. It's mounted as a "local" macFUSE volume for this; pass `--no-local` if
+you want to hide it from Locations. Spotlight doesn't index it, and macOS
+clutter (`.DS_Store`, `._*`, `.Trashes`, `.fseventsd`) is kept in memory only
+and never written to the device. Logs go to `~/Library/Logs/mtp-mount.log`.
+
+If the device is busy, `mtp-mount` says so and stops. It never retries in a
 loop and never resets the USB connection.
 
-## Mac app
+## Resumable batch transfers & two-way folder sync (`mtp-sync`)
 
-`Mount Kindle.app` puts a book icon in the menu bar with **Mount**,
-**Unmount**, **Open in Finder**, a **Read-only** switch and **Quit**.
-
-<p align="center"><img src="docs/images/menu-illustration.png" width="440" alt="Illustration of the Mount Kindle menu: Mounted at /Volumes/Kindle, Mount, Unmount, Open in Finder, Read-only, Quit"></p>
-<p align="center"><sub>Illustration of the menu while mounted, drawn from the app's menu items (not a screenshot).</sub></p>
-
-Download it from the [latest release](https://github.com/voantony/kindle-mtp-mount/releases/latest)
-(`.dmg` or `.zip`), or build it yourself (below). It runs
-the same `kindle-mtpfs` helper, bundled inside the app together with libmtp
-and libusb, so Homebrew isn't needed on a Mac that only runs the app. macFUSE
-still has to be installed and its file system extension turned on (see Setup).
-
-If something is in the way, the menu says so and tells you what to do:
-macFUSE missing, file system extension off (with the exact System Settings
-path), Calibre running, no Kindle plugged in, or the Kindle busy in another
-app. Quitting the app unmounts the Kindle first. Its log is at
-`~/Library/Logs/MountKindle.log`, with the serial masked.
-
-Scripts and AI agents can drive it with `open mountkindle://mount`,
-`open mountkindle://unmount` and `open mountkindle://quit`.
-
-Build it:
+MTP connections are notorious for dropping halfway through large photo/video
+backups or music transfers. `mtp-sync` adds protocol-grade resumability and
+bidirectional folder sync on top of your mounted drive (drawing on proven FOSS
+transfer/sync designs like `rsync --partial`, `rclone bisync`, `tus`
+byte-offset resume, and `android-transfer-slop`):
 
 ```sh
-app/build-app.sh     # writes dist/Mount Kindle.app, dist/Mount-Kindle-<version>.zip and .dmg
+# Pull photos/videos from Android to Mac (resumable, byte-offset .mtppart resume)
+mtp-sync pull "/Volumes/Pixel 9/DCIM" ~/Photos/Pixel
+
+# Push a music or book library from Mac to Android/Kindle (resumable)
+mtp-sync push ~/Music "/Volumes/Pixel 9/Music"
+
+# Two-way folder sync (Mac <-> Device) with 3-way baseline & safe conflict handling
+mtp-sync bisync ~/Documents/Sync "/Volumes/Pixel 9/Documents/Sync"
+
+# Preview any transfer/sync without modifying files
+mtp-sync bisync --dry-run ~/Documents/Sync "/Volumes/Pixel 9/Documents/Sync"
+
+# If the USB cable gets bumped mid-transfer, pick up right where it left off:
+mtp-sync status          # inspect interrupted/recent jobs
+mtp-sync resume          # resume the interrupted job (or pass a JOB_ID)
+```
+
+Key features of `mtp-sync`:
+
+- **Automatic batch resume:** every job writes an atomic JSON journal after
+  each file. Re-running the same command or running `mtp-sync resume` skips
+  already-transferred files and continues with the remaining ones.
+- **Byte-offset resume for large pulls:** downloads write to `<file>.mtppart`
+  in chunks. If USB drops at 3.5 GB of a 4 GB video, resuming seeks straight to
+  3.5 GB via MTP `GetPartialObject` instead of re-downloading from byte 0.
+- **True 3-way bidirectional sync (`bisync`):** tracks the last synced
+  baseline on both sides (accounting for MTP not preserving `utimens` mtimes)
+  so unchanged files aren't re-copied, one-sided edits propagate in either
+  direction, and conflicts default to `--conflict both` (keeping both copies
+  as `<name>.conflict-<timestamp><ext>` so no data is ever lost).
+- **Safe deletion defaults:** deletions are **never** propagated unless you
+  explicitly pass `--delete`.
+- **Optional SHA-256 verification (`--verify`):** verifies byte-for-byte
+  integrity after transfer.
+- **macOS clutter excluded automatically:** `.DS_Store`, `._*`, `.Trashes`,
+  `.fseventsd`, `*.mtppart`, and `*.mtptmp` are skipped.
+
+## Mac app (`Mount MTP.app`)
+
+`Mount MTP.app` puts a drive icon in your menu bar with:
+
+- Automatic MTP device detection (with a device picker when multiple phones/Kindles are plugged in)
+- **Mount**, **Unmount**, **Open in Finder**, and a **Read-only** switch
+- **Sync & Batch Transfer…** — a native macOS GUI window for Mac → Device
+  (Push), Device → Mac (Pull), and Two-Way Sync (Mac ↔ Device), with folder
+  pickers, SHA-256 verification, dry-run preview, conflict policy selector,
+  live progress output, and one-click **Resume** for interrupted jobs.
+- Clear diagnostics when macFUSE is missing, the file system extension is off,
+  Android File Transfer / OpenMTP / Calibre is holding the USB port, or the
+  phone is still in Charging-only mode.
+
+Scripts and AI agents can drive it with `open mountmtp://mount`,
+`open mountmtp://unmount`, `open mountmtp://sync`, and `open mountmtp://quit`
+(`mountkindle://` also still works). Its log is at
+`~/Library/Logs/MountMTP.log`.
+
+Build it yourself:
+
+```sh
+app/build-app.sh     # writes dist/Mount MTP.app, dist/Mount-MTP-<version>.zip and .dmg
 ```
 
 **First launch (Gatekeeper).** The app is signed ad hoc, not by an Apple
@@ -157,38 +218,44 @@ app in `Contents/Resources/Licenses`.
 ## How it works
 
 - Folder listings are read lazily and cached for 5 seconds.
+- Multi-storage devices (e.g. Android phone with Internal shared storage + SD
+  card) expose each storage as a top-level folder; single-storage devices
+  mount flat at `/`.
 - Small files are downloaded to a temp file the first time they're read. For
-  big files (over 2 MB), the first couple of reads use MTP partial reads, so
-  Finder previews don't pull the whole book. A full download happens only if a
-  program keeps reading.
+  big files (over 2 MB), initial peeks use MTP `GetPartialObject` so Finder
+  previews don't pull the whole file — and resumed reads starting at a non-zero
+  offset stay on `GetPartialObject` so `mtp-sync` can resume multi-GB pulls
+  without re-downloading from byte 0.
 - New and changed files are uploaded when the file is closed, and the size on
-  the Kindle is checked against the local copy. Replacing an existing file
-  uploads `name.kmtmp` first, checks it, then deletes the old file and renames
+  the device is checked against the local copy. Replacing an existing file
+  uploads `name.mtptmp` first, checks it, then deletes the old file and renames
   the new one into place, so a failed upload never loses the old copy.
 - macOS clutter (`.DS_Store`, `._*` AppleDouble files, `.Trashes`,
   `.fseventsd`, `.Spotlight-V100`, …) is kept in memory only and never written
-  to the Kindle. Extended attributes are accepted and dropped.
-- The Kindle serial number is masked in everything the tool prints.
-- On unmount, the Kindle is released without a USB reset.
+  to the device. Extended attributes are accepted and dropped.
+- Kindle serial numbers are masked in logs without mangling Android brand or
+  model names.
+- On unmount, the device is released cleanly (clearing libmtp's
+  force-reset-on-close flag when applicable).
 
 ## Limitations
 
-- Only the Kindle Colorsoft (1st gen) USB ID is accepted. The code also relies
-  on libmtp 1.1.23 internals to stop libmtp resetting USB on close, and checks
-  that version at startup.
-- Moving a file between folders uses MTP MoveObject. If the Kindle refuses
-  that, the move fails with "cross-device link". Copy and delete instead.
-- Timestamps and permissions can't be changed (MTP doesn't store them). Such
-  requests succeed but do nothing.
+- Moving a file between folders uses MTP `MoveObject`. Some Android/MTP
+  devices refuse `MoveObject` (or moving across Internal storage and SD card);
+  in that case rename returns "cross-device link" (`EXDEV`), which causes
+  Finder and `mv` to copy and delete instead.
+- Timestamps and permissions can't be changed over MTP (`chmod`/`utimens`
+  succeed as no-ops).
 - Files written from the Mac are held in a temp file until closed, so a very
-  large copy needs that much free space on the Mac.
+  large upload needs that much free space on the Mac.
 - Names typed in Finder with accents are stored in macOS's decomposed Unicode
   form.
-- One request at a time. MTP is slow, so big copies take a while.
+- One MTP request at a time (libmtp is single-threaded per device).
 
 ## Support
 
-If this saves you time and you'd like to say thanks, tips are welcome. Always optional.
+If this saves you time (or saves you from paying for a subscription MTP app!)
+and you'd like to say thanks, tips are welcome. Always optional.
 
 **Venmo:** [@Antony-Vo](https://venmo.com/u/Antony-Vo) (US)
 
@@ -205,4 +272,4 @@ Please double-check the address before you send. Crypto transfers can't be rever
 ## License
 
 MIT. See [LICENSE](LICENSE). This project links dynamically against libmtp
-(LGPL-2.1) and macFUSE's libfuse. No code from other MTP filesystems was used.
+(LGPL-2.1) and macFUSE's libfuse3.

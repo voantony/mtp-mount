@@ -1,11 +1,11 @@
 #!/bin/bash
-# build-app.sh: build "Mount Kindle.app" into dist/ (plus a .zip, and a .dmg if hdiutil works).
+# build-app.sh: build "Mount MTP.app" into dist/ (plus a .zip, and a .dmg if hdiutil works).
 # Needs: Xcode command line tools (swiftc), macFUSE 5 (libfuse3), Homebrew libmtp 1.1.23.
 # Run from the repo root:  app/build-app.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-NAME="Mount Kindle"
+NAME="Mount MTP"
 DIST="$ROOT/dist"
 APP="$DIST/$NAME.app"
 BREW="$(brew --prefix)"
@@ -16,6 +16,7 @@ USBDY="$USB/lib/libusb-1.0.0.dylib"
 command -v swiftc >/dev/null || { echo "swiftc not found: install Xcode or the command line tools" >&2; exit 1; }
 [ -f "$MTPDY" ] && [ -f "$USBDY" ] || { echo "need Homebrew libmtp and libusb (brew install libmtp)" >&2; exit 1; }
 [ -f /usr/local/lib/libfuse3.4.dylib ] || { echo "need macFUSE 5 (https://macfuse.github.io/)" >&2; exit 1; }
+[ -f scripts/mtp-sync ] || { echo "missing scripts/mtp-sync" >&2; exit 1; }
 
 echo "==> helper"
 make -s clean >/dev/null
@@ -25,13 +26,15 @@ echo "==> app bundle"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Frameworks" "$APP/Contents/Resources/Licenses"
 cp app/Info.plist "$APP/Contents/Info.plist"
 swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 \
-  -framework SwiftUI -framework AppKit app/MountKindle.swift -o "$APP/Contents/MacOS/MountKindle"
-cp kindle-mtpfs "$APP/Contents/Helpers/kindle-mtpfs"
+  -framework SwiftUI -framework AppKit app/MountMTP.swift -o "$APP/Contents/MacOS/MountMTP"
+cp mtpfs "$APP/Contents/Helpers/mtpfs"
+cp scripts/mtp-sync "$APP/Contents/Helpers/mtp-sync"
+chmod +x "$APP/Contents/Helpers/mtpfs" "$APP/Contents/Helpers/mtp-sync"
 cp "$MTPDY" "$USBDY" "$APP/Contents/Frameworks/"
 chmod u+w "$APP/Contents/Frameworks/"*.dylib
 
 echo "==> relink bundled libraries with @rpath"
-F="$APP/Contents/Frameworks"; H="$APP/Contents/Helpers/kindle-mtpfs"
+F="$APP/Contents/Frameworks"; H="$APP/Contents/Helpers/mtpfs"
 install_name_tool -id @rpath/libusb-1.0.0.dylib "$F/libusb-1.0.0.dylib"
 install_name_tool -id @rpath/libmtp.9.dylib "$F/libmtp.9.dylib"
 for dep in $(otool -L "$F/libmtp.9.dylib" | awk 'NR>1{print $1}' | grep 'libusb-1.0'); do
@@ -60,7 +63,7 @@ codesign --verify --strict --deep "$APP"
 
 echo "==> packages"
 VER="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' app/Info.plist)"
-ZIP="$DIST/Mount-Kindle-$VER.zip"; DMG="$DIST/Mount-Kindle-$VER.dmg"
+ZIP="$DIST/Mount-MTP-$VER.zip"; DMG="$DIST/Mount-MTP-$VER.dmg"
 rm -f "$ZIP" "$DMG"
 (cd "$DIST" && ditto -c -k --keepParent "$NAME.app" "$ZIP")
 STAGE="$(mktemp -d)"; cp -R "$APP" "$STAGE/"; ln -s /Applications "$STAGE/Applications"

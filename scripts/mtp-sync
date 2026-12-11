@@ -1,0 +1,1448 @@
+#!/usr/bin/env python3
+"""mtp-sync: resumable batch transfer and bidirectional folder sync for MTP mounts.
+
+Supports:
+  - push   SRC DST      One-way resumable transfer (local -> device)
+  - pull   SRC DST      One-way resumable transfer (device -> local, with byte-offset .mtppart resume)
+  - bisync LEFT RIGHT   Bidirectional 3-way folder sync with MTP-aware mtime baseline
+  - resume [JOB_ID]     Resume an interrupted transfer/sync job
+  - status              List saved transfer/sync jobs
+  - clean  [--all|ID]   Remove completed (or specified/--all) job journals
+
+Standard library only (Python 3.9+).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import errno
+import fnmatch
+import hashlib
+import json
+import os
+import signal
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_IO_ERROR = 4
+EXIT_INTERRUPTED = 130
+
+DEFAULT_EXCLUDES: Tuple[str, ...] = (
+    ".DS_Store",
+    "._*",
+    ".Trashes",
+    ".Trash",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".TemporaryItems",
+    "*.mtppart",
+    "*.mtptmp",
+)
+
+MTIME_TOLERANCE_SEC = 2.0
+JOURNAL_VERSION = 1
+BASELINE_VERSION = 1
+CONFLICT_MODES = ("both", "newer", "left", "right", "skip")
+
+
+class SyncInterrupted(Exception):
+    """Raised when a transfer is interrupted by SIGINT/SIGTERM."""
+
+
+class VerificationError(OSError):
+    """Raised when post-transfer size or SHA-256 verification fails."""
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_bytes(num: int) -> str:
+    value = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num} B"
+
+
+def get_state_dir() -> str:
+    env_dir = os.environ.get("MTP_SYNC_STATE_DIR", "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/mtp-mount")
+    return os.path.expanduser("~/.local/state/mtp-mount")
+
+
+def compute_job_id(mode: str, src: str, dst: str) -> str:
+    key = f"{mode}|{os.path.realpath(src)}|{os.path.realpath(dst)}"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
+def atomic_write_json(path: str, data: Dict[str, Any]) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+        return None
+    except (OSError, ValueError):
+        return None
+
+
+def sha256_file(path: str, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def is_excluded(rel_path: str, patterns: Sequence[str]) -> bool:
+    norm = rel_path.replace(os.sep, "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    for pat in patterns:
+        if fnmatch.fnmatch(norm, pat):
+            return True
+        for part in parts:
+            if fnmatch.fnmatch(part, pat):
+                return True
+    return False
+
+
+@dataclasses.dataclass
+class FileEntry:
+    rel_path: str
+    abs_path: str
+    size: int
+    mtime: float
+
+
+def scan_tree(root: str, excludes: Sequence[str]) -> Dict[str, FileEntry]:
+    """Scan a directory tree into {rel_path: FileEntry}, pruning excluded dirs."""
+    entries: Dict[str, FileEntry] = {}
+    root = os.path.abspath(root)
+    if not os.path.exists(root):
+        return entries
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        if rel_dir == ".":
+            rel_dir = ""
+        # Prune excluded directories in-place
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            rel_d = f"{rel_dir}/{d}" if rel_dir else d
+            if not is_excluded(rel_d, excludes):
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            rel_f = f"{rel_dir}/{fname}" if rel_dir else fname
+            if is_excluded(rel_f, excludes):
+                continue
+            abs_f = os.path.join(dirpath, fname)
+            st = os.stat(abs_f)
+            entries[rel_f] = FileEntry(
+                rel_path=rel_f,
+                abs_path=abs_f,
+                size=st.st_size,
+                mtime=st.st_mtime,
+            )
+    return entries
+
+
+def remove_empty_dirs(root: str, excludes: Sequence[str]) -> None:
+    """Remove empty subdirectories under root (best-effort)."""
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if os.path.abspath(dirpath) == root:
+            continue
+        rel_dir = os.path.relpath(dirpath, root).replace(os.sep, "/")
+        if is_excluded(rel_dir, excludes):
+            continue
+        try:
+            if not os.listdir(dirpath):
+                os.rmdir(dirpath)
+        except OSError:
+            pass
+
+
+@dataclasses.dataclass
+class SyncOptions:
+    dry_run: bool = False
+    verify: bool = False
+    delete: bool = False
+    conflict: str = "both"
+    excludes: List[str] = dataclasses.field(default_factory=list)
+    retries: int = 3
+    wait_reconnect: float = 0.0
+    chunk_mb: float = 1.0
+    no_partial: bool = False
+    quiet: bool = False
+
+    def all_excludes(self) -> Tuple[str, ...]:
+        return DEFAULT_EXCLUDES + tuple(self.excludes)
+
+    def chunk_bytes(self) -> int:
+        return max(4096, int(self.chunk_mb * 1024 * 1024))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "verify": self.verify,
+            "delete": self.delete,
+            "conflict": self.conflict,
+            "excludes": list(self.excludes),
+            "retries": self.retries,
+            "wait_reconnect": self.wait_reconnect,
+            "chunk_mb": self.chunk_mb,
+            "no_partial": self.no_partial,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SyncOptions":
+        return cls(
+            verify=bool(data.get("verify", False)),
+            delete=bool(data.get("delete", False)),
+            conflict=str(data.get("conflict", "both")),
+            excludes=list(data.get("excludes", [])),
+            retries=int(data.get("retries", 3)),
+            wait_reconnect=float(data.get("wait_reconnect", 0.0)),
+            chunk_mb=float(data.get("chunk_mb", 1.0)),
+            no_partial=bool(data.get("no_partial", False)),
+        )
+
+
+class JournalStore:
+    def __init__(self, state_dir: Optional[str] = None) -> None:
+        self.state_dir = state_dir or get_state_dir()
+
+    def job_path(self, job_id: str) -> str:
+        return os.path.join(self.state_dir, f"job_{job_id}.json")
+
+    def baseline_path(self, pair_id: str) -> str:
+        return os.path.join(self.state_dir, f"bisync_{pair_id}.json")
+
+    def load_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        return read_json(self.job_path(job_id))
+
+    def save_job(self, job: Dict[str, Any]) -> None:
+        job["updated_at"] = utc_now_iso()
+        atomic_write_json(self.job_path(job["job_id"]), job)
+
+    def delete_job(self, job_id: str) -> bool:
+        path = self.job_path(job_id)
+        if os.path.exists(path):
+            os.unlink(path)
+            return True
+        return False
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        if not os.path.isdir(self.state_dir):
+            return []
+        jobs: List[Dict[str, Any]] = []
+        for fname in sorted(os.listdir(self.state_dir)):
+            if fname.startswith("job_") and fname.endswith(".json"):
+                data = read_json(os.path.join(self.state_dir, fname))
+                if data and "job_id" in data:
+                    jobs.append(data)
+        jobs.sort(key=lambda j: j.get("updated_at", ""), reverse=True)
+        return jobs
+
+    def load_baseline(self, pair_id: str) -> Dict[str, Any]:
+        data = read_json(self.baseline_path(pair_id))
+        if data and isinstance(data.get("files"), dict):
+            return data
+        return {
+            "version": BASELINE_VERSION,
+            "pair_id": pair_id,
+            "left": "",
+            "right": "",
+            "updated_at": utc_now_iso(),
+            "files": {},
+        }
+
+    def save_baseline(self, pair_id: str, baseline: Dict[str, Any]) -> None:
+        baseline["version"] = BASELINE_VERSION
+        baseline["pair_id"] = pair_id
+        baseline["updated_at"] = utc_now_iso()
+        atomic_write_json(self.baseline_path(pair_id), baseline)
+
+
+class SyncEngine:
+    def __init__(
+        self,
+        store: Optional[JournalStore] = None,
+        out: Optional[Any] = None,
+        err: Optional[Any] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.store = store or JournalStore()
+        self.out = out if out is not None else sys.stdout
+        self.err = err if err is not None else sys.stderr
+        self.sleep_fn = sleep_fn
+
+    def _log(self, msg: str, quiet: bool = False) -> None:
+        if not quiet:
+            print(msg, file=self.out)
+
+    def _err(self, msg: str) -> None:
+        print(msg, file=self.err)
+
+    def _wait_for_paths(self, paths: Sequence[str], timeout: float, quiet: bool) -> bool:
+        if timeout <= 0:
+            return all(self._path_accessible(p) for p in paths)
+        deadline = time.monotonic() + timeout
+        announced = False
+        while True:
+            if all(self._path_accessible(p) for p in paths):
+                if announced:
+                    self._log("Device reconnected.", quiet=quiet)
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            if not announced:
+                self._log(
+                    f"Waiting up to {timeout:.0f}s for path(s) to reconnect...",
+                    quiet=quiet,
+                )
+                announced = True
+            self.sleep_fn(0.5)
+
+    @staticmethod
+    def _path_accessible(path: str) -> bool:
+        try:
+            os.stat(path)
+            return True
+        except OSError:
+            return False
+
+    def copy_file(
+        self,
+        src_path: str,
+        dst_path: str,
+        *,
+        use_partial: bool,
+        options: SyncOptions,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[int, Optional[str]]:
+        """Copy src_path to dst_path.
+
+        When use_partial=True (writing to local filesystem), stages into
+        <dst_path>.mtppart and resumes from existing byte offset via seek()
+        on src_path (triggering MTP GetPartialObject in mtpfs).
+
+        Returns (bytes_total, sha256_or_none).
+        """
+        st = os.stat(src_path)
+        src_size = st.st_size
+        chunk_bytes = options.chunk_bytes()
+        dst_parent = os.path.dirname(dst_path)
+        if dst_parent:
+            os.makedirs(dst_parent, exist_ok=True)
+
+        if use_partial:
+            part_path = dst_path + ".mtppart"
+            offset = 0
+            if not options.no_partial and os.path.exists(part_path):
+                try:
+                    existing_len = os.path.getsize(part_path)
+                except OSError:
+                    existing_len = 0
+                if 0 < existing_len <= src_size:
+                    offset = existing_len
+                else:
+                    offset = 0
+
+            hasher = hashlib.sha256() if (options.verify and offset == 0) else None
+            bytes_done = offset
+            if progress_cb and offset > 0:
+                progress_cb(bytes_done, src_size)
+
+            if offset < src_size or (src_size == 0 and not os.path.exists(part_path)):
+                mode = "r+b" if offset > 0 else "wb"
+                with open(src_path, "rb") as src_f, open(part_path, mode) as dst_f:
+                    if offset > 0:
+                        src_f.seek(offset)
+                        dst_f.seek(offset)
+                        dst_f.truncate(offset)
+                    chunks_since_cb = 0
+                    while True:
+                        buf = src_f.read(chunk_bytes)
+                        if not buf:
+                            break
+                        dst_f.write(buf)
+                        if hasher is not None:
+                            hasher.update(buf)
+                        bytes_done += len(buf)
+                        chunks_since_cb += 1
+                        if progress_cb and chunks_since_cb >= 4:
+                            progress_cb(bytes_done, src_size)
+                            chunks_since_cb = 0
+                    dst_f.flush()
+
+            if progress_cb:
+                progress_cb(bytes_done, src_size)
+
+            actual_size = os.path.getsize(part_path)
+            if actual_size != src_size:
+                raise VerificationError(
+                    f"Size mismatch for {dst_path}: expected {src_size}, got {actual_size}"
+                )
+
+            digest: Optional[str] = None
+            if options.verify:
+                src_hash = hasher.hexdigest() if hasher is not None else sha256_file(src_path, chunk_bytes)
+                dst_hash = sha256_file(part_path, chunk_bytes)
+                if src_hash != dst_hash:
+                    try:
+                        os.unlink(part_path)
+                    except OSError:
+                        pass
+                    raise VerificationError(
+                        f"SHA-256 mismatch for {dst_path}: src={src_hash[:12]} dst={dst_hash[:12]}"
+                    )
+                digest = dst_hash
+
+            os.replace(part_path, dst_path)
+            try:
+                os.utime(dst_path, (st.st_atime, st.st_mtime))
+            except OSError:
+                pass
+            return src_size, digest
+
+        # Direct write (e.g., to MTP mount where mtpfs stages internally)
+        hasher = hashlib.sha256() if options.verify else None
+        bytes_done = 0
+        with open(src_path, "rb") as src_f, open(dst_path, "wb") as dst_f:
+            chunks_since_cb = 0
+            while True:
+                buf = src_f.read(chunk_bytes)
+                if not buf:
+                    break
+                dst_f.write(buf)
+                if hasher is not None:
+                    hasher.update(buf)
+                bytes_done += len(buf)
+                chunks_since_cb += 1
+                if progress_cb and chunks_since_cb >= 4:
+                    progress_cb(bytes_done, src_size)
+                    chunks_since_cb = 0
+            dst_f.flush()
+
+        if progress_cb:
+            progress_cb(bytes_done, src_size)
+
+        actual_size = os.path.getsize(dst_path)
+        if actual_size != src_size:
+            raise VerificationError(
+                f"Size mismatch for {dst_path}: expected {src_size}, got {actual_size}"
+            )
+
+        digest = None
+        if options.verify:
+            assert hasher is not None
+            src_hash = hasher.hexdigest()
+            dst_hash = sha256_file(dst_path, chunk_bytes)
+            if src_hash != dst_hash:
+                raise VerificationError(
+                    f"SHA-256 mismatch for {dst_path}: src={src_hash[:12]} dst={dst_hash[:12]}"
+                )
+            digest = dst_hash
+
+        try:
+            os.utime(dst_path, (st.st_atime, st.st_mtime))
+        except OSError:
+            pass
+        return src_size, digest
+
+    def _copy_with_retries(
+        self,
+        src_path: str,
+        dst_path: str,
+        *,
+        use_partial: bool,
+        options: SyncOptions,
+        reconnect_roots: Sequence[str],
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[int, Optional[str]]:
+        attempts = max(0, options.retries) + 1
+        last_exc: Optional[OSError] = None
+        for attempt in range(attempts):
+            try:
+                return self.copy_file(
+                    src_path,
+                    dst_path,
+                    use_partial=use_partial,
+                    options=options,
+                    progress_cb=progress_cb,
+                )
+            except OSError as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    break
+                if options.wait_reconnect > 0 and not all(
+                    self._path_accessible(r) for r in reconnect_roots
+                ):
+                    self._wait_for_paths(reconnect_roots, options.wait_reconnect, options.quiet)
+                backoff = min(5.0, 0.5 * (2 ** attempt))
+                self._log(
+                    f"  I/O error on {os.path.basename(src_path)} ({exc}); "
+                    f"retry {attempt + 1}/{options.retries} in {backoff:.1f}s...",
+                    quiet=options.quiet,
+                )
+                self.sleep_fn(backoff)
+        assert last_exc is not None
+        raise last_exc
+
+    def _init_or_load_job(
+        self,
+        mode: str,
+        src: str,
+        dst: str,
+        options: SyncOptions,
+    ) -> Dict[str, Any]:
+        src_real = os.path.realpath(src)
+        dst_real = os.path.realpath(dst)
+        job_id = compute_job_id(mode, src_real, dst_real)
+        existing = self.store.load_job(job_id)
+        if existing and existing.get("state") in ("interrupted", "running", "failed"):
+            existing["state"] = "running"
+            existing["options"] = options.to_dict()
+            existing["last_error"] = None
+            return existing
+        return {
+            "version": JOURNAL_VERSION,
+            "job_id": job_id,
+            "mode": mode,
+            "src": src_real,
+            "dst": dst_real,
+            "state": "running",
+            "created_at": utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "options": options.to_dict(),
+            "total_files": 0,
+            "done_files": 0,
+            "total_bytes": 0,
+            "done_bytes": 0,
+            "completed": {},
+            "in_progress": None,
+            "last_error": None,
+        }
+
+    def _files_match(self, src_path: str, dst_path: str, verify: bool, chunk_bytes: int) -> bool:
+        if not os.path.exists(dst_path):
+            return False
+        try:
+            src_st = os.stat(src_path)
+            dst_st = os.stat(dst_path)
+        except OSError:
+            return False
+        if src_st.st_size != dst_st.st_size:
+            return False
+        if verify:
+            return sha256_file(src_path, chunk_bytes) == sha256_file(dst_path, chunk_bytes)
+        return True
+
+    def _handle_interrupted(
+        self,
+        job: Dict[str, Any],
+        *,
+        error_msg: Optional[str],
+        exit_code: int,
+    ) -> int:
+        job["state"] = "interrupted"
+        job["last_error"] = error_msg
+        self.store.save_job(job)
+        done_f = job.get("done_files", 0)
+        total_f = job.get("total_files", 0)
+        done_b = job.get("done_bytes", 0)
+        total_b = job.get("total_bytes", 0)
+        if error_msg:
+            self._err(f"Transfer interrupted: {error_msg}")
+        else:
+            self._err("Transfer interrupted by user.")
+        self._err(
+            f"Progress saved: {done_f}/{total_f} files "
+            f"({format_bytes(done_b)} / {format_bytes(total_b)})"
+        )
+        self._err(f"Resume with: mtp-sync resume {job['job_id']}")
+        return exit_code
+
+    def run_oneway(
+        self,
+        mode: str,
+        src: str,
+        dst: str,
+        options: SyncOptions,
+    ) -> int:
+        """Run one-way transfer: push (local -> device) or pull (device -> local)."""
+        assert mode in ("push", "pull")
+        use_partial = mode == "pull"
+
+        if not os.path.exists(src):
+            if options.wait_reconnect > 0:
+                self._wait_for_paths([src], options.wait_reconnect, options.quiet)
+            if not os.path.exists(src):
+                self._err(f"Source does not exist: {src}")
+                return EXIT_IO_ERROR
+
+        src_is_file = os.path.isfile(src)
+        excludes = options.all_excludes()
+
+        # Build file plan: list of (rel_path, src_abs, dst_abs, size, mtime)
+        plan: List[Tuple[str, str, str, int, float]] = []
+        dst_is_dir = False
+
+        if src_is_file:
+            st = os.stat(src)
+            fname = os.path.basename(src)
+            if os.path.isdir(dst) or dst.endswith("/") or dst.endswith(os.sep):
+                dst_file = os.path.join(dst, fname)
+                dst_root = dst
+            else:
+                dst_file = dst
+                dst_root = os.path.dirname(os.path.abspath(dst)) or "."
+            plan.append((fname, os.path.abspath(src), os.path.abspath(dst_file), st.st_size, st.st_mtime))
+            src_root = os.path.dirname(os.path.abspath(src)) or "."
+        else:
+            dst_is_dir = True
+            src_root = os.path.abspath(src)
+            dst_root = os.path.abspath(dst)
+            src_entries = scan_tree(src_root, excludes)
+            for rel_path, entry in sorted(src_entries.items()):
+                dst_abs = os.path.join(dst_root, rel_path.replace("/", os.sep))
+                plan.append((rel_path, entry.abs_path, dst_abs, entry.size, entry.mtime))
+
+        # Deletions (only when directory sync + --delete)
+        deletions: List[Tuple[str, str]] = []
+        if dst_is_dir and options.delete and os.path.isdir(dst_root):
+            dst_entries = scan_tree(dst_root, excludes)
+            src_rel_set = {item[0] for item in plan}
+            for rel_path, entry in sorted(dst_entries.items()):
+                if rel_path not in src_rel_set:
+                    deletions.append((rel_path, entry.abs_path))
+
+        total_files = len(plan)
+        total_bytes = sum(item[3] for item in plan)
+
+        if options.dry_run:
+            self._log(
+                f"[dry-run] {mode} {src} -> {dst} ({total_files} files, {format_bytes(total_bytes)})",
+                quiet=options.quiet,
+            )
+            for rel_path, src_abs, dst_abs, size, _mtime in plan:
+                if self._files_match(src_abs, dst_abs, options.verify, options.chunk_bytes()):
+                    self._log(f"  [skip] {rel_path}", quiet=options.quiet)
+                else:
+                    self._log(f"  [copy] {rel_path} ({format_bytes(size)})", quiet=options.quiet)
+            for rel_path, _dst_abs in deletions:
+                self._log(f"  [delete] {rel_path}", quiet=options.quiet)
+            return EXIT_OK
+
+        job = self._init_or_load_job(mode, src, dst, options)
+        completed_map: Dict[str, Any] = job.setdefault("completed", {})
+        job["total_files"] = total_files
+        job["total_bytes"] = total_bytes
+
+        # Recompute done counts from already-completed items still in plan
+        done_files = 0
+        done_bytes = 0
+        for rel_path, _src_abs, dst_abs, size, _mtime in plan:
+            prev = completed_map.get(rel_path)
+            if prev and prev.get("size") == size and os.path.exists(dst_abs):
+                done_files += 1
+                done_bytes += size
+        job["done_files"] = done_files
+        job["done_bytes"] = done_bytes
+        self.store.save_job(job)
+
+        prev_sigterm = _install_sigterm_handler()
+        try:
+            copied_count = 0
+            skipped_count = 0
+            deleted_count = 0
+
+            for rel_path, src_abs, dst_abs, size, mtime in plan:
+                # Skip if already completed in this job and still present on disk
+                prev = completed_map.get(rel_path)
+                if prev and prev.get("size") == size and os.path.exists(dst_abs):
+                    if not options.verify or (
+                        prev.get("sha256") and sha256_file(dst_abs, options.chunk_bytes()) == prev.get("sha256")
+                    ):
+                        skipped_count += 1
+                        continue
+
+                # Skip if destination already matches source
+                if self._files_match(src_abs, dst_abs, options.verify, options.chunk_bytes()):
+                    digest = sha256_file(dst_abs, options.chunk_bytes()) if options.verify else None
+                    completed_map[rel_path] = {
+                        "size": size,
+                        "mtime": mtime,
+                        "action": "skip",
+                        "sha256": digest,
+                    }
+                    done_files += 1
+                    done_bytes += size
+                    skipped_count += 1
+                    job["done_files"] = done_files
+                    job["done_bytes"] = done_bytes
+                    job["in_progress"] = None
+                    self.store.save_job(job)
+                    continue
+
+                base_done_bytes = done_bytes
+
+                def _on_progress(bytes_so_far: int, total_file_bytes: int) -> None:
+                    job["in_progress"] = {
+                        "rel_path": rel_path,
+                        "bytes_done": bytes_so_far,
+                        "total_bytes": total_file_bytes,
+                    }
+                    job["done_bytes"] = base_done_bytes + bytes_so_far
+                    self.store.save_job(job)
+
+                self._log(f"  [{mode}] {rel_path} ({format_bytes(size)})", quiet=options.quiet)
+                _, digest = self._copy_with_retries(
+                    src_abs,
+                    dst_abs,
+                    use_partial=use_partial,
+                    options=options,
+                    reconnect_roots=[src_root, dst_root] if os.path.exists(dst_root) else [src_root],
+                    progress_cb=_on_progress,
+                )
+
+                completed_map[rel_path] = {
+                    "size": size,
+                    "mtime": mtime,
+                    "action": "copy",
+                    "sha256": digest,
+                }
+                done_files += 1
+                done_bytes += size
+                copied_count += 1
+                job["done_files"] = done_files
+                job["done_bytes"] = done_bytes
+                job["in_progress"] = None
+                self.store.save_job(job)
+
+            for rel_path, dst_abs in deletions:
+                self._log(f"  [delete] {rel_path}", quiet=options.quiet)
+                os.unlink(dst_abs)
+                deleted_count += 1
+            if deletions:
+                remove_empty_dirs(dst_root, excludes)
+
+            job["state"] = "completed"
+            job["in_progress"] = None
+            job["last_error"] = None
+            self.store.save_job(job)
+
+            self._log(
+                f"Completed {mode} [{job['job_id']}]: "
+                f"{copied_count} copied, {skipped_count} skipped, {deleted_count} deleted "
+                f"({format_bytes(done_bytes)}).",
+                quiet=options.quiet,
+            )
+            return EXIT_OK
+
+        except (KeyboardInterrupt, SyncInterrupted):
+            return self._handle_interrupted(job, error_msg=None, exit_code=EXIT_INTERRUPTED)
+        except OSError as exc:
+            return self._handle_interrupted(job, error_msg=str(exc), exit_code=EXIT_IO_ERROR)
+        finally:
+            _restore_sigterm_handler(prev_sigterm)
+
+    # ------------------------------------------------------------------
+    # Bidirectional 3-way sync (bisync)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _side_changed(
+        entry: FileEntry,
+        base_size: int,
+        base_mtime: float,
+        base_sha256: Optional[str],
+        verify: bool,
+        chunk_bytes: int,
+    ) -> bool:
+        if entry.size != base_size:
+            return True
+        if verify and base_sha256 is not None:
+            return sha256_file(entry.abs_path, chunk_bytes) != base_sha256
+        if abs(entry.mtime - base_mtime) > MTIME_TOLERANCE_SEC:
+            return True
+        return False
+
+    @staticmethod
+    def _make_conflict_rel(rel_path: str, existing_paths: set) -> str:
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        stem, ext = os.path.splitext(rel_path)
+        candidate = f"{stem}.conflict-{ts}{ext}"
+        counter = 1
+        while candidate in existing_paths:
+            candidate = f"{stem}.conflict-{ts}-{counter}{ext}"
+            counter += 1
+        existing_paths.add(candidate)
+        return candidate
+
+    def _record_baseline_entry(
+        self,
+        baseline: Dict[str, Any],
+        pair_id: str,
+        rel_path: str,
+        left_abs: str,
+        right_abs: str,
+        sha256_hex: Optional[str],
+    ) -> None:
+        l_st = os.stat(left_abs)
+        r_st = os.stat(right_abs)
+        baseline["files"][rel_path] = {
+            "left_size": l_st.st_size,
+            "left_mtime": l_st.st_mtime,
+            "right_size": r_st.st_size,
+            "right_mtime": r_st.st_mtime,
+            "sha256": sha256_hex,
+        }
+        self.store.save_baseline(pair_id, baseline)
+
+    def run_bisync(
+        self,
+        left: str,
+        right: str,
+        options: SyncOptions,
+    ) -> int:
+        if options.conflict not in CONFLICT_MODES:
+            self._err(f"Invalid conflict mode: {options.conflict}")
+            return EXIT_USAGE
+
+        if not (os.path.isdir(left) and os.path.isdir(right)):
+            if options.wait_reconnect > 0:
+                self._wait_for_paths([left, right], options.wait_reconnect, options.quiet)
+            if not os.path.isdir(left):
+                self._err(f"Left directory does not exist: {left}")
+                return EXIT_IO_ERROR
+            if not os.path.isdir(right):
+                self._err(f"Right directory does not exist: {right}")
+                return EXIT_IO_ERROR
+
+        left_root = os.path.abspath(left)
+        right_root = os.path.abspath(right)
+        excludes = options.all_excludes()
+        chunk_bytes = options.chunk_bytes()
+
+        pair_id = compute_job_id("bisync", left_root, right_root)
+        baseline = self.store.load_baseline(pair_id)
+        baseline["left"] = os.path.realpath(left_root)
+        baseline["right"] = os.path.realpath(right_root)
+        base_files: Dict[str, Dict[str, Any]] = baseline.setdefault("files", {})
+
+        left_entries = scan_tree(left_root, excludes)
+        right_entries = scan_tree(right_root, excludes)
+
+        all_paths = sorted(set(left_entries.keys()) | set(right_entries.keys()) | set(base_files.keys()))
+
+        # Plan actions: list of (action, rel_path, size_bytes)
+        # Actions:
+        #   copy_l2r, copy_r2l, del_left, del_right, skip_del_left, skip_del_right,
+        #   conflict_both, conflict_skip, sync_base_only, prune_base
+        actions: List[Tuple[str, str, int]] = []
+
+        for rel_path in all_paths:
+            l_ent = left_entries.get(rel_path)
+            r_ent = right_entries.get(rel_path)
+            b_ent = base_files.get(rel_path)
+
+            if l_ent is None and r_ent is None:
+                actions.append(("prune_base", rel_path, 0))
+                continue
+
+            if l_ent is not None and r_ent is None:
+                if b_ent is None:
+                    actions.append(("copy_l2r", rel_path, l_ent.size))
+                else:
+                    l_changed = self._side_changed(
+                        l_ent,
+                        b_ent["left_size"],
+                        b_ent["left_mtime"],
+                        b_ent.get("sha256"),
+                        options.verify,
+                        chunk_bytes,
+                    )
+                    if l_changed:
+                        # Modify wins over delete
+                        actions.append(("copy_l2r", rel_path, l_ent.size))
+                    elif options.delete:
+                        actions.append(("del_left", rel_path, 0))
+                    else:
+                        actions.append(("skip_del_left", rel_path, 0))
+                continue
+
+            if l_ent is None and r_ent is not None:
+                if b_ent is None:
+                    actions.append(("copy_r2l", rel_path, r_ent.size))
+                else:
+                    r_changed = self._side_changed(
+                        r_ent,
+                        b_ent["right_size"],
+                        b_ent["right_mtime"],
+                        b_ent.get("sha256"),
+                        options.verify,
+                        chunk_bytes,
+                    )
+                    if r_changed:
+                        # Modify wins over delete
+                        actions.append(("copy_r2l", rel_path, r_ent.size))
+                    elif options.delete:
+                        actions.append(("del_right", rel_path, 0))
+                    else:
+                        actions.append(("skip_del_right", rel_path, 0))
+                continue
+
+            # Present on BOTH sides
+            assert l_ent is not None and r_ent is not None
+            if b_ent is not None:
+                l_changed = self._side_changed(
+                    l_ent,
+                    b_ent["left_size"],
+                    b_ent["left_mtime"],
+                    b_ent.get("sha256"),
+                    options.verify,
+                    chunk_bytes,
+                )
+                r_changed = self._side_changed(
+                    r_ent,
+                    b_ent["right_size"],
+                    b_ent["right_mtime"],
+                    b_ent.get("sha256"),
+                    options.verify,
+                    chunk_bytes,
+                )
+                if not l_changed and not r_changed:
+                    continue
+                if l_changed and not r_changed:
+                    actions.append(("copy_l2r", rel_path, l_ent.size))
+                    continue
+                if r_changed and not l_changed:
+                    actions.append(("copy_r2l", rel_path, r_ent.size))
+                    continue
+                # Both changed -> check if content is actually identical before declaring conflict
+                if l_ent.size == r_ent.size and (
+                    sha256_file(l_ent.abs_path, chunk_bytes) == sha256_file(r_ent.abs_path, chunk_bytes)
+                ):
+                    actions.append(("sync_base_only", rel_path, 0))
+                    continue
+            else:
+                # Neither side in baseline yet (initial sync)
+                if l_ent.size == r_ent.size:
+                    if options.verify:
+                        if sha256_file(l_ent.abs_path, chunk_bytes) == sha256_file(r_ent.abs_path, chunk_bytes):
+                            actions.append(("sync_base_only", rel_path, 0))
+                            continue
+                    else:
+                        if abs(l_ent.mtime - r_ent.mtime) <= MTIME_TOLERANCE_SEC:
+                            actions.append(("sync_base_only", rel_path, 0))
+                            continue
+                        # Different MTP mtime on same-size file: check content hash
+                        if sha256_file(l_ent.abs_path, chunk_bytes) == sha256_file(r_ent.abs_path, chunk_bytes):
+                            actions.append(("sync_base_only", rel_path, 0))
+                            continue
+
+            # Genuine conflict!
+            mode_c = options.conflict
+            if mode_c == "left":
+                actions.append(("copy_l2r", rel_path, l_ent.size))
+            elif mode_c == "right":
+                actions.append(("copy_r2l", rel_path, r_ent.size))
+            elif mode_c == "newer":
+                if l_ent.mtime >= r_ent.mtime:
+                    actions.append(("copy_l2r", rel_path, l_ent.size))
+                else:
+                    actions.append(("copy_r2l", rel_path, r_ent.size))
+            elif mode_c == "skip":
+                actions.append(("conflict_skip", rel_path, 0))
+            else:
+                # "both"
+                actions.append(("conflict_both", rel_path, l_ent.size + r_ent.size))
+
+        transfer_actions = [
+            a for a in actions if a[0] in ("copy_l2r", "copy_r2l", "conflict_both")
+        ]
+        total_files = len(transfer_actions)
+        total_bytes = sum(a[2] for a in transfer_actions)
+
+        if options.dry_run:
+            self._log(
+                f"[dry-run] bisync {left} <-> {right} "
+                f"({total_files} transfers, {format_bytes(total_bytes)})",
+                quiet=options.quiet,
+            )
+            for act, rel_path, size in actions:
+                if act in ("sync_base_only", "prune_base"):
+                    continue
+                self._log(f"  [{act}] {rel_path}" + (f" ({format_bytes(size)})" if size else ""), quiet=options.quiet)
+            return EXIT_OK
+
+        job = self._init_or_load_job("bisync", left_root, right_root, options)
+        job["total_files"] = total_files
+        job["total_bytes"] = total_bytes
+        job["done_files"] = 0
+        job["done_bytes"] = 0
+        self.store.save_job(job)
+
+        existing_all = set(left_entries.keys()) | set(right_entries.keys())
+        done_files = 0
+        done_bytes = 0
+        copied_l2r = 0
+        copied_r2l = 0
+        deleted_count = 0
+        skipped_deletes = 0
+        conflicts_count = 0
+
+        prev_sigterm = _install_sigterm_handler()
+        try:
+            for act, rel_path, size in actions:
+                left_abs = os.path.join(left_root, rel_path.replace("/", os.sep))
+                right_abs = os.path.join(right_root, rel_path.replace("/", os.sep))
+
+                if act == "prune_base":
+                    base_files.pop(rel_path, None)
+                    self.store.save_baseline(pair_id, baseline)
+                    continue
+
+                if act == "sync_base_only":
+                    digest = sha256_file(left_abs, chunk_bytes) if options.verify else None
+                    self._record_baseline_entry(baseline, pair_id, rel_path, left_abs, right_abs, digest)
+                    continue
+
+                if act == "skip_del_left":
+                    skipped_deletes += 1
+                    self._log(
+                        f"  [skip-delete] {rel_path} deleted on right (pass --delete to remove from left)",
+                        quiet=options.quiet,
+                    )
+                    continue
+
+                if act == "skip_del_right":
+                    skipped_deletes += 1
+                    self._log(
+                        f"  [skip-delete] {rel_path} deleted on left (pass --delete to remove from right)",
+                        quiet=options.quiet,
+                    )
+                    continue
+
+                if act == "del_left":
+                    self._log(f"  [delete-left] {rel_path}", quiet=options.quiet)
+                    os.unlink(left_abs)
+                    base_files.pop(rel_path, None)
+                    self.store.save_baseline(pair_id, baseline)
+                    deleted_count += 1
+                    continue
+
+                if act == "del_right":
+                    self._log(f"  [delete-right] {rel_path}", quiet=options.quiet)
+                    os.unlink(right_abs)
+                    base_files.pop(rel_path, None)
+                    self.store.save_baseline(pair_id, baseline)
+                    deleted_count += 1
+                    continue
+
+                if act == "conflict_skip":
+                    conflicts_count += 1
+                    self._log(f"  [conflict-skip] {rel_path} (both sides modified)", quiet=options.quiet)
+                    continue
+
+                if act == "copy_l2r":
+                    self._log(f"  [left->right] {rel_path} ({format_bytes(size)})", quiet=options.quiet)
+                    base_done = done_bytes
+
+                    def _cb_l2r(b_done: int, b_tot: int) -> None:
+                        job["in_progress"] = {"rel_path": rel_path, "bytes_done": b_done, "total_bytes": b_tot}
+                        job["done_bytes"] = base_done + b_done
+                        self.store.save_job(job)
+
+                    _, digest = self._copy_with_retries(
+                        left_abs,
+                        right_abs,
+                        use_partial=False,
+                        options=options,
+                        reconnect_roots=[left_root, right_root],
+                        progress_cb=_cb_l2r,
+                    )
+                    self._record_baseline_entry(baseline, pair_id, rel_path, left_abs, right_abs, digest)
+                    done_files += 1
+                    done_bytes += size
+                    copied_l2r += 1
+                    job["done_files"] = done_files
+                    job["done_bytes"] = done_bytes
+                    job["in_progress"] = None
+                    job.setdefault("completed", {})[rel_path] = {"size": size, "action": "copy_l2r"}
+                    self.store.save_job(job)
+                    continue
+
+                if act == "copy_r2l":
+                    self._log(f"  [right->left] {rel_path} ({format_bytes(size)})", quiet=options.quiet)
+                    base_done = done_bytes
+
+                    def _cb_r2l(b_done: int, b_tot: int) -> None:
+                        job["in_progress"] = {"rel_path": rel_path, "bytes_done": b_done, "total_bytes": b_tot}
+                        job["done_bytes"] = base_done + b_done
+                        self.store.save_job(job)
+
+                    _, digest = self._copy_with_retries(
+                        right_abs,
+                        left_abs,
+                        use_partial=True,
+                        options=options,
+                        reconnect_roots=[left_root, right_root],
+                        progress_cb=_cb_r2l,
+                    )
+                    self._record_baseline_entry(baseline, pair_id, rel_path, left_abs, right_abs, digest)
+                    done_files += 1
+                    done_bytes += size
+                    copied_r2l += 1
+                    job["done_files"] = done_files
+                    job["done_bytes"] = done_bytes
+                    job["in_progress"] = None
+                    job.setdefault("completed", {})[rel_path] = {"size": size, "action": "copy_r2l"}
+                    self.store.save_job(job)
+                    continue
+
+                if act == "conflict_both":
+                    conflicts_count += 1
+                    conflict_rel = self._make_conflict_rel(rel_path, existing_all)
+                    conflict_left_abs = os.path.join(left_root, conflict_rel.replace("/", os.sep))
+                    conflict_right_abs = os.path.join(right_root, conflict_rel.replace("/", os.sep))
+                    self._log(
+                        f"  [conflict-both] {rel_path} -> keeping right copy as {conflict_rel}",
+                        quiet=options.quiet,
+                    )
+                    # 1. Save right's version to left as conflict file (partial-resumable)
+                    _, conflict_digest = self._copy_with_retries(
+                        right_abs,
+                        conflict_left_abs,
+                        use_partial=True,
+                        options=options,
+                        reconnect_roots=[left_root, right_root],
+                    )
+                    # 2. Mirror conflict file onto right
+                    self._copy_with_retries(
+                        conflict_left_abs,
+                        conflict_right_abs,
+                        use_partial=False,
+                        options=options,
+                        reconnect_roots=[left_root, right_root],
+                    )
+                    # 3. Copy left's version onto right's original path
+                    _, main_digest = self._copy_with_retries(
+                        left_abs,
+                        right_abs,
+                        use_partial=False,
+                        options=options,
+                        reconnect_roots=[left_root, right_root],
+                    )
+                    self._record_baseline_entry(
+                        baseline, pair_id, conflict_rel, conflict_left_abs, conflict_right_abs, conflict_digest
+                    )
+                    self._record_baseline_entry(
+                        baseline, pair_id, rel_path, left_abs, right_abs, main_digest
+                    )
+                    done_files += 1
+                    done_bytes += size
+                    job["done_files"] = done_files
+                    job["done_bytes"] = done_bytes
+                    job["in_progress"] = None
+                    job.setdefault("completed", {})[rel_path] = {"size": size, "action": "conflict_both"}
+                    self.store.save_job(job)
+
+            if deleted_count > 0:
+                remove_empty_dirs(left_root, excludes)
+                remove_empty_dirs(right_root, excludes)
+
+            job["state"] = "completed"
+            job["in_progress"] = None
+            job["last_error"] = None
+            self.store.save_job(job)
+
+            self._log(
+                f"Completed bisync [{job['job_id']}]: "
+                f"{copied_l2r} left->right, {copied_r2l} right->left, "
+                f"{deleted_count} deleted, {skipped_deletes} delete-skipped, "
+                f"{conflicts_count} conflicts.",
+                quiet=options.quiet,
+            )
+            return EXIT_OK
+
+        except (KeyboardInterrupt, SyncInterrupted):
+            return self._handle_interrupted(job, error_msg=None, exit_code=EXIT_INTERRUPTED)
+        except OSError as exc:
+            return self._handle_interrupted(job, error_msg=str(exc), exit_code=EXIT_IO_ERROR)
+        finally:
+            _restore_sigterm_handler(prev_sigterm)
+
+    # ------------------------------------------------------------------
+    # resume / status / clean
+    # ------------------------------------------------------------------
+
+    def run_resume(
+        self,
+        job_id: Optional[str],
+        overrides: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        jobs = self.store.list_jobs()
+        incomplete = [j for j in jobs if j.get("state") in ("interrupted", "running", "failed")]
+
+        target: Optional[Dict[str, Any]] = None
+        if job_id is None:
+            if len(incomplete) == 1:
+                target = incomplete[0]
+            elif len(incomplete) == 0:
+                self._err("No incomplete jobs to resume.")
+                return EXIT_USAGE
+            else:
+                self._err("Multiple incomplete jobs found; specify a JOB_ID:")
+                for j in incomplete:
+                    self._err(f"  {j['job_id']}  {j['mode']:6s}  {j['src']} -> {j['dst']}  ({j['state']})")
+                return EXIT_USAGE
+        else:
+            matches = [j for j in jobs if j["job_id"] == job_id or j["job_id"].startswith(job_id)]
+            if len(matches) == 1:
+                target = matches[0]
+            elif len(matches) == 0:
+                self._err(f"Job not found: {job_id}")
+                return EXIT_USAGE
+            else:
+                self._err(f"Ambiguous job ID prefix: {job_id}")
+                return EXIT_USAGE
+
+        opts = SyncOptions.from_dict(target.get("options", {}))
+        if overrides:
+            for key, val in overrides.items():
+                if val is not None:
+                    setattr(opts, key, val)
+
+        mode = target["mode"]
+        src = target["src"]
+        dst = target["dst"]
+        self._log(f"Resuming {mode} job [{target['job_id']}]: {src} -> {dst}", quiet=opts.quiet)
+        if mode in ("push", "pull"):
+            return self.run_oneway(mode, src, dst, opts)
+        if mode == "bisync":
+            return self.run_bisync(src, dst, opts)
+        self._err(f"Unknown job mode: {mode}")
+        return EXIT_ERROR
+
+    def run_status(self, as_json: bool = False) -> int:
+        jobs = self.store.list_jobs()
+        if as_json:
+            print(json.dumps(jobs, indent=2), file=self.out)
+            return EXIT_OK
+        if not jobs:
+            self._log("No saved mtp-sync jobs.")
+            return EXIT_OK
+        for j in jobs:
+            done_f = j.get("done_files", 0)
+            tot_f = j.get("total_files", 0)
+            done_b = format_bytes(j.get("done_bytes", 0))
+            tot_b = format_bytes(j.get("total_bytes", 0))
+            self._log(
+                f"{j['job_id']}  {j.get('state', '?'):11s}  {j.get('mode', '?'):6s}  "
+                f"{done_f}/{tot_f} files ({done_b}/{tot_b})  "
+                f"{j.get('updated_at', '')}  {j.get('src', '')} -> {j.get('dst', '')}"
+            )
+        return EXIT_OK
+
+    def run_clean(self, job_id: Optional[str] = None, clean_all: bool = False) -> int:
+        if job_id:
+            if self.store.delete_job(job_id):
+                self._log(f"Removed job {job_id}.")
+                return EXIT_OK
+            self._err(f"Job not found: {job_id}")
+            return EXIT_USAGE
+
+        jobs = self.store.list_jobs()
+        removed = 0
+        for j in jobs:
+            if clean_all or j.get("state") == "completed":
+                if self.store.delete_job(j["job_id"]):
+                    removed += 1
+        self._log(f"Removed {removed} job(s).")
+        return EXIT_OK
+
+
+def _sigterm_handler(_signum: int, _frame: Any) -> None:
+    raise SyncInterrupted("SIGTERM")
+
+
+def _install_sigterm_handler() -> Any:
+    try:
+        return signal.signal(signal.SIGTERM, _sigterm_handler)
+    except (ValueError, OSError):
+        return None
+
+
+def _restore_sigterm_handler(prev: Any) -> None:
+    if prev is not None:
+        try:
+            signal.signal(signal.SIGTERM, prev)
+        except (ValueError, OSError):
+            pass
+
+
+def _add_common_sync_args(parser: argparse.ArgumentParser, include_conflict: bool = False) -> None:
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Show planned actions without modifying files")
+    parser.add_argument("--verify", action="store_true", help="Verify SHA-256 checksums after transfer")
+    parser.add_argument("--delete", action="store_true", help="Propagate deletions (off by default for safety)")
+    if include_conflict:
+        parser.add_argument(
+            "--conflict",
+            choices=CONFLICT_MODES,
+            default="both",
+            help="Conflict resolution strategy (default: both)",
+        )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Exclude glob pattern (repeatable)",
+    )
+    parser.add_argument("--retries", type=int, default=3, metavar="N", help="Per-file retry count (default: 3)")
+    parser.add_argument(
+        "--wait-reconnect",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Seconds to wait for mount/device to reappear on disconnect (default: 0)",
+    )
+    parser.add_argument(
+        "--chunk-mb",
+        type=float,
+        default=1.0,
+        metavar="N",
+        help="Copy chunk size in MiB (default: 1)",
+    )
+    parser.add_argument("--no-partial", action="store_true", help="Disable .mtppart byte-offset resume")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress progress output")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mtp-sync",
+        description="Resumable batch transfer and bidirectional folder sync for MTP mounts.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_push = sub.add_parser("push", help="Resumable one-way transfer (local -> device)")
+    p_push.add_argument("src", help="Source local file or directory")
+    p_push.add_argument("dst", help="Destination device directory (or file)")
+    _add_common_sync_args(p_push, include_conflict=False)
+
+    p_pull = sub.add_parser("pull", help="Resumable one-way transfer (device -> local)")
+    p_pull.add_argument("src", help="Source device file or directory")
+    p_pull.add_argument("dst", help="Destination local directory (or file)")
+    _add_common_sync_args(p_pull, include_conflict=False)
+
+    p_bi = sub.add_parser("bisync", help="Bidirectional 3-way folder sync (left <-> right)")
+    p_bi.add_argument("left", help="Left directory (e.g. local Mac folder)")
+    p_bi.add_argument("right", help="Right directory (e.g. mounted device folder)")
+    _add_common_sync_args(p_bi, include_conflict=True)
+
+    p_res = sub.add_parser("resume", help="Resume an interrupted transfer/sync job")
+    p_res.add_argument("job_id", nargs="?", default=None, help="Job ID to resume (optional if only one incomplete)")
+    p_res.add_argument("-n", "--dry-run", action="store_true", default=None)
+    p_res.add_argument("--retries", type=int, default=None, metavar="N")
+    p_res.add_argument("--wait-reconnect", type=float, default=None, metavar="SECONDS")
+    p_res.add_argument("-q", "--quiet", action="store_true", default=None)
+
+    p_stat = sub.add_parser("status", help="List saved transfer/sync jobs")
+    p_stat.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_clean = sub.add_parser("clean", help="Remove completed (or specified/--all) job journals")
+    p_clean.add_argument("job_id", nargs="?", default=None, help="Specific job ID to remove")
+    p_clean.add_argument("--all", action="store_true", dest="clean_all", help="Remove all job journals")
+
+    return parser
+
+
+def _options_from_args(args: argparse.Namespace) -> SyncOptions:
+    return SyncOptions(
+        dry_run=bool(getattr(args, "dry_run", False)),
+        verify=bool(getattr(args, "verify", False)),
+        delete=bool(getattr(args, "delete", False)),
+        conflict=str(getattr(args, "conflict", "both")),
+        excludes=list(getattr(args, "exclude", []) or []),
+        retries=int(getattr(args, "retries", 3)),
+        wait_reconnect=float(getattr(args, "wait_reconnect", 0.0)),
+        chunk_mb=float(getattr(args, "chunk_mb", 1.0)),
+        no_partial=bool(getattr(args, "no_partial", False)),
+        quiet=bool(getattr(args, "quiet", False)),
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    engine = SyncEngine()
+
+    if args.command == "push":
+        return engine.run_oneway("push", args.src, args.dst, _options_from_args(args))
+    if args.command == "pull":
+        return engine.run_oneway("pull", args.src, args.dst, _options_from_args(args))
+    if args.command == "bisync":
+        return engine.run_bisync(args.left, args.right, _options_from_args(args))
+    if args.command == "resume":
+        overrides = {
+            "dry_run": args.dry_run,
+            "retries": args.retries,
+            "wait_reconnect": args.wait_reconnect,
+            "quiet": args.quiet,
+        }
+        return engine.run_resume(args.job_id, overrides=overrides)
+    if args.command == "status":
+        return engine.run_status(as_json=args.json)
+    if args.command == "clean":
+        return engine.run_clean(job_id=args.job_id, clean_all=args.clean_all)
+
+    parser.print_help()
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

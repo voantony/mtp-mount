@@ -19,14 +19,16 @@ static pid_t km_filt_pid = -1;
 static void km_wr(int fd, const char *s, size_t n) {
   while (n) { ssize_t w = write(fd, s, n); if (w <= 0) { if (errno == EINTR) continue; return; } s += w; n -= (size_t)w; }
 }
+static int km_alnum(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 static int km_serialch(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'); }
 static void km_redact_out(int fd, const char *s, size_t n) {
   static const char rep[] = "GR\xe2\x80\xa6(redacted)";
   size_t i = 0, st = 0;
   while (i < n) {
-    if (s[i] == 'G') {
-      size_t j = i + 1; while (j < n && km_serialch(s[j])) j++;
-      if (j - i - 1 >= 3) { km_wr(fd, s + st, i - st); km_wr(fd, rep, sizeof rep - 1); i = j; st = j; continue; }
+    if (s[i] == 'G' && (i == 0 || !km_alnum(s[i - 1]))) {
+      size_t j = i + 1; int has_digit = 0;
+      while (j < n && km_serialch(s[j])) { if (s[j] >= '0' && s[j] <= '9') has_digit = 1; j++; }
+      if (j - i >= 10 && has_digit) { km_wr(fd, s + st, i - st); km_wr(fd, rep, sizeof rep - 1); i = j; st = j; continue; }
     }
     i++;
   }
