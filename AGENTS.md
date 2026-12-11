@@ -46,8 +46,8 @@ permanent** (there's no Trash on MTP devices).
 
 3. **Get the code and run the installer.**
    ```sh
-   git clone https://github.com/voantony/kindle-mtp-mount.git
-   cd kindle-mtp-mount
+   git clone https://github.com/voantony/mtp-mount.git
+   cd mtp-mount
    ./install.sh                  # or: ./install.sh --prefix /some/writable/bin
    ```
    It's safe to run more than once. It installs `libmtp` with Homebrew if

@@ -1,6 +1,6 @@
 # mtp-mount (formerly kindle-mtp-mount)
 
-[![Latest release](https://img.shields.io/github/v/release/voantony/kindle-mtp-mount)](https://github.com/voantony/kindle-mtp-mount/releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/voantony/mtp-mount)](https://github.com/voantony/mtp-mount/releases/latest)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Mount **any Android phone, tablet, Kindle, or MTP device** on macOS as a native
@@ -50,13 +50,13 @@ hacks:
 ## Install
 
 - **App (easiest):** download **Mount MTP** (`.dmg`) from the
-  [latest release](https://github.com/voantony/kindle-mtp-mount/releases/latest),
+  [latest release](https://github.com/voantony/mtp-mount/releases/latest),
   drag **Mount MTP** to Applications, and open it (right-click → **Open** the
   first time; see [First launch](#mac-app)). You also need
   [macFUSE](https://macfuse.github.io/) 5.x with its file system extension
   turned on; see [Setup](#setup).
 - **With your AI agent:** give it this repo's link
-  (`https://github.com/voantony/kindle-mtp-mount`). [AGENTS.md](AGENTS.md)
+  (`https://github.com/voantony/mtp-mount`). [AGENTS.md](AGENTS.md)
   tells it what to run and which steps you have to do yourself, and
   [install.sh](install.sh) does the rest.
 - **Manually (command line):** install [macFUSE](https://macfuse.github.io/)

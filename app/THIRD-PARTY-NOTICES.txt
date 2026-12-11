@@ -2,7 +2,7 @@ Mount MTP: third-party software
 ===============================
 
 Mount MTP itself (the app, the mtpfs helper, and the mtp-sync helper) is MIT licensed.
-See LICENSE-kindle-mtp-mount.txt. Source: https://github.com/voantony/kindle-mtp-mount
+See LICENSE-mtp-mount.txt. Source: https://github.com/voantony/mtp-mount
 
 The app bundles two libraries, unmodified, as separate dynamic libraries in
 Contents/Frameworks. Both are licensed under the GNU Lesser General Public

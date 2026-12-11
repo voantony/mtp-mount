@@ -46,7 +46,7 @@ install_name_tool -add_rpath @executable_path/../Frameworks "$H"
 if otool -L "$H" "$F"/*.dylib | grep -q "$BREW"; then echo "Homebrew paths still linked:" >&2; otool -L "$H" "$F"/*.dylib >&2; exit 1; fi
 
 echo "==> licenses"
-cp LICENSE "$APP/Contents/Resources/Licenses/LICENSE-kindle-mtp-mount.txt"
+cp LICENSE "$APP/Contents/Resources/Licenses/LICENSE-mtp-mount.txt"
 for pair in "libmtp:$MTP" "libusb:$USB"; do
   n="${pair%%:*}"; d="${pair#*:}"; v="$(basename "$(readlink -f "$d")")"
   lic="$(ls "$d"/COPYING* "$d"/LICENSE* 2>/dev/null | head -1 || true)"
